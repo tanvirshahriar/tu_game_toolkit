@@ -94,8 +94,8 @@ pub mod plot {
     use super::*;
     use plotters::prelude::*;
 
-    /// Save a simple bar chart of Shapley values to a PNG file.
-    pub fn save_shapley_png(values: &[f64], path: impl AsRef<std::path::Path>) -> Result<()> {
+    /// Save a simple bar chart of values to a PNG file.
+    pub fn save_bar_png(values: &[f64], title: &str, path: impl AsRef<std::path::Path>) -> Result<()> {
         let root = BitMapBackend::new(path.as_ref(), (900, 500)).into_drawing_area();
         root.fill(&WHITE).map_err(|_| TUGameError::Numerical("plot fill failed"))?;
 
@@ -107,10 +107,10 @@ pub mod plot {
 
         let mut chart = ChartBuilder::on(&root)
             .margin(15)
-            .caption("Shapley values", ("sans-serif", 30))
+            .caption(title, ("sans-serif", 30))
             .x_label_area_size(40)
             .y_label_area_size(60)
-            .build_cartesian_2d(0..values.len(), -max_v..max_v)
+            .build_cartesian_2d(0..values.len(), (-max_v * 1.05)..(max_v * 1.05))
             .map_err(|_| TUGameError::Numerical("plot build failed"))?;
 
         chart.configure_mesh().draw().map_err(|_| TUGameError::Numerical("plot mesh failed"))?;
@@ -124,100 +124,73 @@ pub mod plot {
         Ok(())
     }
 
+    /// Save a simple bar chart of Shapley values to a PNG file.
+    pub fn save_shapley_png(values: &[f64], path: impl AsRef<std::path::Path>) -> Result<()> {
+        save_bar_png(values, "Shapley values", path)
+    }
+
     /// Save a simple bar chart of Banzhaf values to a PNG file.
     pub fn save_banzhaf_png(values: &[f64], path: impl AsRef<std::path::Path>) -> Result<()> {
+        save_bar_png(values, "Banzhaf values", path)
+    }
+
+    /// Save a simple scatter plot (x[i], y[i]) to a PNG file.
+    pub fn save_scatter_png(
+        x: &[f64],
+        y: &[f64],
+        title: &str,
+        x_label: &str,
+        y_label: &str,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<()> {
+        if x.len() != y.len() {
+            return Err(TUGameError::Numerical("scatter x and y must have same length"));
+        }
+
         let root = BitMapBackend::new(path.as_ref(), (900, 500)).into_drawing_area();
-    root.fill(&WHITE)
-        .map_err(|_| TUGameError::Numerical("plot fill failed"))?;
+        root.fill(&WHITE).map_err(|_| TUGameError::Numerical("plot fill failed"))?;
 
-    let max_v = values
-        .iter()
-        .cloned()
-        .map(|x| x.abs())
-        .fold(0.0_f64, f64::max)
-        .max(1e-9);
+        let (min_x, max_x) = min_max(x).ok_or(TUGameError::Numerical("empty data"))?;
+        let (min_y, max_y) = min_max(y).ok_or(TUGameError::Numerical("empty data"))?;
 
-    let mut chart = ChartBuilder::on(&root)
-        .margin(15)
-        .caption("Banzhaf values", ("sans-serif", 30))
-        .x_label_area_size(40)
-        .y_label_area_size(60)
-        .build_cartesian_2d(0..values.len(), (-max_v * 1.05)..(max_v * 1.05))
-        .map_err(|_| TUGameError::Numerical("plot build failed"))?;
+        let pad_x = (max_x - min_x).abs().max(1e-9) * 0.08;
+        let pad_y = (max_y - min_y).abs().max(1e-9) * 0.12;
 
-    chart
-        .configure_mesh()
-        .draw()
-        .map_err(|_| TUGameError::Numerical("plot mesh failed"))?;
+        let mut chart = ChartBuilder::on(&root)
+            .margin(15)
+            .caption(title, ("sans-serif", 30))
+            .x_label_area_size(45)
+            .y_label_area_size(60)
+            .build_cartesian_2d((min_x - pad_x)..(max_x + pad_x), (min_y - pad_y)..(max_y + pad_y))
+            .map_err(|_| TUGameError::Numerical("plot build failed"))?;
 
-    chart
-        .draw_series(values.iter().enumerate().map(|(i, v)| {
-            Rectangle::new([(i, 0.0), (i + 1, *v)], BLUE.filled())
-        }))
-        .map_err(|_| TUGameError::Numerical("plot series failed"))?;
+        chart
+            .configure_mesh()
+            .x_desc(x_label)
+            .y_desc(y_label)
+            .draw()
+            .map_err(|_| TUGameError::Numerical("plot mesh failed"))?;
 
-    root.present()
-        .map_err(|_| TUGameError::Numerical("plot present failed"))?;
-    Ok(())
-}
+        chart
+            .draw_series(x.iter().zip(y.iter()).map(|(xi, yi)| {
+                Circle::new((*xi, *yi), 4, RED.filled())
+            }))
+            .map_err(|_| TUGameError::Numerical("plot series failed"))?;
 
-/// Save a simple scatter plot (x[i], y[i]) to a PNG file.
-pub fn save_scatter_png(
-    x: &[f64],
-    y: &[f64],
-    title: &str,
-    x_label: &str,
-    y_label: &str,
-    path: impl AsRef<std::path::Path>,
-) -> Result<()> {
-    if x.len() != y.len() {
-        return Err(TUGameError::Numerical("scatter x and y must have same length"));
+        root.present().map_err(|_| TUGameError::Numerical("plot present failed"))?;
+        Ok(())
     }
 
-    let root = BitMapBackend::new(path.as_ref(), (900, 500)).into_drawing_area();
-    root.fill(&WHITE).map_err(|_| TUGameError::Numerical("plot fill failed"))?;
-
-    let (min_x, max_x) = min_max(x).ok_or(TUGameError::Numerical("empty data"))?;
-    let (min_y, max_y) = min_max(y).ok_or(TUGameError::Numerical("empty data"))?;
-
-    let pad_x = (max_x - min_x).abs().max(1e-9) * 0.08;
-    let pad_y = (max_y - min_y).abs().max(1e-9) * 0.12;
-
-    let mut chart = ChartBuilder::on(&root)
-        .margin(15)
-        .caption(title, ("sans-serif", 30))
-        .x_label_area_size(45)
-        .y_label_area_size(60)
-        .build_cartesian_2d((min_x - pad_x)..(max_x + pad_x), (min_y - pad_y)..(max_y + pad_y))
-        .map_err(|_| TUGameError::Numerical("plot build failed"))?;
-
-    chart
-        .configure_mesh()
-        .x_desc(x_label)
-        .y_desc(y_label)
-        .draw()
-        .map_err(|_| TUGameError::Numerical("plot mesh failed"))?;
-
-    chart
-        .draw_series(x.iter().zip(y.iter()).map(|(xi, yi)| {
-            Circle::new((*xi, *yi), 4, RED.filled())
-        }))
-        .map_err(|_| TUGameError::Numerical("plot series failed"))?;
-
-    root.present().map_err(|_| TUGameError::Numerical("plot present failed"))?;
-    Ok(())
-}
-
-fn min_max(xs: &[f64]) -> Option<(f64, f64)> {
-    let mut it = xs.iter().cloned();
-    let first = it.next()?;
-    let mut mn = first;
-    let mut mx = first;
-    for v in it {
-        if v < mn { mn = v; }
-        if v > mx { mx = v; }
+    fn min_max(xs: &[f64]) -> Option<(f64, f64)> {
+        let mut it = xs.iter().cloned();
+        let first = it.next()?;
+        let mut mn = first;
+        let mut mx = first;
+        for v in it {
+            if v < mn { mn = v; }
+            if v > mx { mx = v; }
+        }
+        Some((mn, mx))
     }
-    Some((mn, mx))
-}
 
 }

@@ -23,6 +23,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Shapley cost share",
             format!("{out_dir}/length_vs_costshare.png"),
         )?;
+    
+
+        viz::plot::save_bar_png(
+            &cost_shares,
+            "Airport: Shapley cost shares",
+            format!("{out_dir}/costshares.png"),
+        )?;
     }
+
     Ok(())
 }
