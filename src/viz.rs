@@ -1,148 +1,102 @@
 use crate::error::{Result, TUGameError};
 use crate::game::TUGame;
-use rand::{Rng, SeedableRng};
-use rand_chacha::ChaCha20Rng;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
 
-/// Normalization options for converting raw Banzhaf values into a "power index".
-#[derive(Debug, Clone, Copy)]
-pub enum Normalize {
-    /// No normalization (returns TU Banzhaf values; may be negative).
-    None,
-    /// Divide by sum of absolute values (common for voting-game power indices).
-    L1Abs,
-    /// Divide by sum of values (only sensible when values are nonnegative).
-    Sum,
+/// Serializable snapshot of a TU game.
+/// For table games, `values` is present; for oracle games, it is omitted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameSnapshot {
+    pub n: usize,
+    pub values: Option<Vec<f64>>,
 }
 
-/// Config for Monte Carlo Banzhaf estimation.
-#[derive(Debug, Clone, Copy)]
-pub struct MonteCarloConfig {
-    pub samples: usize,
-    pub seed: u64,
-    pub normalize: Normalize,
+/// Save a game (if it is table-based) to JSON.
+pub fn save_game_json(game: &TUGame, path: impl AsRef<Path>) -> Result<()> {
+    // We can only serialize table games without introspecting an oracle.
+    let snap = snapshot(game)?;
+    let s = serde_json::to_string_pretty(&snap).map_err(|_| TUGameError::Numerical("json serialize failed"))?;
+    std::fs::write(path, s).map_err(|_| TUGameError::Numerical("failed to write file"))?;
+    Ok(())
 }
 
-impl Default for MonteCarloConfig {
-    fn default() -> Self {
-        Self {
-            samples: 50_000,
-            seed: 0,
-            normalize: Normalize::None,
-        }
+/// Load a table-based game from JSON produced by [`save_game_json`].
+pub fn load_game_json(path: impl AsRef<Path>) -> Result<TUGame> {
+    let bytes = std::fs::read_to_string(path).map_err(|_| TUGameError::Numerical("failed to read file"))?;
+    let snap: GameSnapshot = serde_json::from_str(&bytes).map_err(|_| TUGameError::Numerical("json parse failed"))?;
+    match snap.values {
+        Some(values) => TUGame::table(snap.n, values),
+        None => Err(TUGameError::Numerical("snapshot has no values (oracle games cannot be loaded)")),
     }
 }
 
-/// Exact Banzhaf values in O(n * 2^n).
-///
-/// Definition (TU Banzhaf value):
-///   β_i = (1 / 2^(n-1)) * sum_{S ⊆ N\{i}} [ v(S ∪ {i}) - v(S) ]
-///
-/// Note: for general TU games this can be negative. For "power indices", use normalization.
-pub fn exact(game: &TUGame, normalize: Normalize) -> Result<Vec<f64>> {
+/// Save Shapley values to CSV with columns: player, value.
+pub fn save_shapley_csv(values: &[f64], path: impl AsRef<Path>) -> Result<()> {
+    let mut wtr = csv::Writer::from_path(path).map_err(|_| TUGameError::Numerical("failed to create csv"))?;
+    wtr.write_record(["player", "value"]).map_err(|_| TUGameError::Numerical("csv write failed"))?;
+    for (i, v) in values.iter().enumerate() {
+        wtr.write_record([i.to_string(), v.to_string()]).map_err(|_| TUGameError::Numerical("csv write failed"))?;
+    }
+    wtr.flush().map_err(|_| TUGameError::Numerical("csv flush failed"))?;
+    Ok(())
+}
+
+/// Make a markdown table for Shapley values.
+pub fn shapley_markdown(values: &[f64]) -> String {
+    let mut s = String::from("| player | shapley |\n|---:|---:|\n");
+    for (i, v) in values.iter().enumerate() {
+        s.push_str(&format!("| {} | {:.6} |\n", i, v));
+    }
+    s
+}
+
+fn snapshot(game: &TUGame) -> Result<GameSnapshot> {
+    // Hack: detect table by attempting to serialize by querying all masks via v_mask and size 2^n.
+    // If n is too large, refuse.
     let n = game.n();
-    if n == 0 {
-        return Ok(vec![]);
-    }
-
-    // Keep consistent with the crate's "small n" exact algorithms.
     if n > 30 {
-        return Err(TUGameError::Numerical(
-            "exact Banzhaf requires n <= 30 (use monte_carlo for larger n)",
-        ));
+        return Err(TUGameError::Numerical("refusing to snapshot games with n>30"));
     }
-
-    let total_masks: u64 = 1u64 << n;
-    let mut beta = vec![0.0f64; n];
-
-    // Iterate all coalitions S and add marginal for each i ∉ S.
-    for mask in 0..total_masks {
-        let v_s = game.value_mask(mask)?;
-        for i in 0..n {
-            let bit = 1u64 << i;
-            if (mask & bit) == 0 {
-                let with = mask | bit;
-                let v_with = game.value_mask(with)?;
-                beta[i] += v_with - v_s;
-            }
-        }
+    let total = 1u64 << n;
+    let mut values = Vec::with_capacity(total as usize);
+    for mask in 0..total {
+        values.push(game.value_mask(mask)?);
     }
-
-    // Average over coalitions S ⊆ N\{i}: there are 2^(n-1) such coalitions.
-    let denom = (1u64 << (n - 1)) as f64;
-    for x in &mut beta {
-        *x /= denom;
-    }
-
-    Ok(apply_normalize(beta, normalize))
+    Ok(GameSnapshot { n, values: Some(values) })
 }
 
-/// Approximate the Banzhaf value via Monte Carlo sampling (O(samples * n)).
-///
-/// We sample a random coalition M ⊆ N uniformly. For each player i, define base = M \\ {i},
-/// which is uniform over subsets of N\\{i}. Then add the marginal v(base ∪ {i}) - v(base).
-pub fn monte_carlo(game: &TUGame, cfg: MonteCarloConfig) -> Result<Vec<f64>> {
-    let n = game.n();
-    if n == 0 {
-        return Ok(vec![]);
-    }
+#[cfg(feature = "plot")]
+pub mod plot {
+    use super::*;
+    use plotters::prelude::*;
 
-    if n > 63 {
-        return Err(TUGameError::Numerical(
-            "monte_carlo Banzhaf requires n <= 63 (u64 mask limitation)",
-        ));
-    }
+    /// Save a simple bar chart of Shapley values to a PNG file.
+    pub fn save_shapley_png(values: &[f64], path: impl AsRef<Path>) -> Result<()> {
+        let root = BitMapBackend::new(path.as_ref(), (900, 500)).into_drawing_area();
+        root.fill(&WHITE).map_err(|_| TUGameError::Numerical("plot fill failed"))?;
 
-    if cfg.samples == 0 {
-        return Err(TUGameError::Numerical("samples must be > 0"));
-    }
+        let max_v = values
+            .iter()
+            .cloned()
+            .fold(0.0f64, |a, b| a.max(b.abs()))
+            .max(1e-9);
 
-    let mut rng = ChaCha20Rng::seed_from_u64(cfg.seed);
-    let full_mask_max = (1u64 << n) - 1u64;
+        let mut chart = ChartBuilder::on(&root)
+            .margin(15)
+            .caption("Shapley values", ("sans-serif", 30))
+            .x_label_area_size(40)
+            .y_label_area_size(60)
+            .build_cartesian_2d(0..values.len(), (-max_v..max_v))
+            .map_err(|_| TUGameError::Numerical("plot build failed"))?;
 
-    let mut beta = vec![0.0f64; n];
+        chart.configure_mesh().draw().map_err(|_| TUGameError::Numerical("plot mesh failed"))?;
 
-    for _ in 0..cfg.samples {
-        let m = (rng.gen::<u64>()) & full_mask_max;
+        chart.draw_series(values.iter().enumerate().map(|(i, v)| {
+            Rectangle::new([(i, 0.0), (i + 1, *v)], BLUE.filled())
+        }))
+        .map_err(|_| TUGameError::Numerical("plot series failed"))?;
 
-        for i in 0..n {
-            let bit = 1u64 << i;
-            let base = m & !bit; // remove i
-            let with = base | bit;
-
-            let v_base = game.value_mask(base)?;
-            let v_with = game.value_mask(with)?;
-            beta[i] += v_with - v_base;
-        }
-    }
-
-    let denom = cfg.samples as f64;
-    for x in &mut beta {
-        *x /= denom;
-    }
-
-    Ok(apply_normalize(beta, cfg.normalize))
-}
-
-fn apply_normalize(mut values: Vec<f64>, norm: Normalize) -> Vec<f64> {
-    match norm {
-        Normalize::None => values,
-        Normalize::L1Abs => {
-            let s: f64 = values.iter().map(|x| x.abs()).sum();
-            if s > 0.0 {
-                for x in &mut values {
-                    *x /= s;
-                }
-            }
-            values
-        }
-        Normalize::Sum => {
-            let s: f64 = values.iter().sum();
-            if s != 0.0 {
-                for x in &mut values {
-                    *x /= s;
-                }
-            }
-            values
-        }
+        root.present().map_err(|_| TUGameError::Numerical("plot present failed"))?;
+        Ok(())
     }
 }
