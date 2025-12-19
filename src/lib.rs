@@ -15,6 +15,7 @@ pub mod game;
 pub mod solution;
 pub mod stats;
 pub mod viz;
+pub mod generators;
 
 pub use coalition::{Coalition, PlayerId};
 pub use error::{Result, TUGameError};
