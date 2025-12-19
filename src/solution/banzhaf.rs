@@ -1,24 +1,20 @@
-//! Banzhaf value / (normalized) Banzhaf index for TU characteristic-function games.
-//!
-//! For TU games, the (normalized) Banzhaf *value* for player i is:
-//!   β_i = (1 / 2^(n-1)) * sum_{S ⊆ N\{i}} [ v(S ∪ {i}) - v(S) ]
-//!
-//! This can be negative for general TU games.
-//! For voting/simple games, people often report a *normalized index* (e.g., divide by sum |β_i|).
+use crate::error::{Result, TUGameError};
+use crate::game::TUGame;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha20Rng;
 
-use crate::{error::GameError, game::GameValueAccess};
-
-/// How to post-process raw Banzhaf values into a “power index”.
+/// Normalization options for converting raw Banzhaf values into a "power index".
 #[derive(Debug, Clone, Copy)]
 pub enum Normalize {
-    /// Return the TU Banzhaf values (can be negative).
+    /// No normalization (returns TU Banzhaf values; may be negative).
     None,
-    /// Divide by sum of absolute values (common for power-index reporting).
+    /// Divide by sum of absolute values (common for voting-game power indices).
     L1Abs,
     /// Divide by sum of values (only sensible when values are nonnegative).
     Sum,
 }
 
+/// Config for Monte Carlo Banzhaf estimation.
 #[derive(Debug, Clone, Copy)]
 pub struct MonteCarloConfig {
     pub samples: usize,
@@ -28,24 +24,37 @@ pub struct MonteCarloConfig {
 
 impl Default for MonteCarloConfig {
     fn default() -> Self {
-        Self { samples: 50_000, seed: 0, normalize: Normalize::None }
+        Self {
+            samples: 50_000,
+            seed: 0,
+            normalize: Normalize::None,
+        }
     }
 }
 
-/// Exact Banzhaf values in O(n * 2^n). Requires n <= 63 if you use u64 masks internally.
-pub fn exact<G: GameValueAccess>(game: &G, normalize: Normalize) -> Result<Vec<f64>, GameError> {
+/// Exact Banzhaf values in O(n * 2^n).
+///
+/// Definition (TU Banzhaf value):
+///   β_i = (1 / 2^(n-1)) * sum_{S ⊆ N\{i}} [ v(S ∪ {i}) - v(S) ]
+///
+/// Note: for general TU games this can be negative. For "power indices", use normalization.
+pub fn exact(game: &TUGame, normalize: Normalize) -> Result<Vec<f64>> {
     let n = game.n();
     if n == 0 {
         return Ok(vec![]);
     }
-    if n > 63 {
-        return Err(GameError::TooManyPlayers { n, max: 63 });
+
+    // Keep consistent with the crate's "small n" exact algorithms.
+    if n > 30 {
+        return Err(TUGameError::Numerical(
+            "exact Banzhaf requires n <= 30 (use monte_carlo for larger n)",
+        ));
     }
 
     let total_masks: u64 = 1u64 << n;
     let mut beta = vec![0.0f64; n];
 
-    // For each coalition S (mask), add marginal contribution of adding i not in S.
+    // Iterate all coalitions S and add marginal for each i ∉ S.
     for mask in 0..total_masks {
         let v_s = game.value_mask(mask)?;
         for i in 0..n {
@@ -58,7 +67,7 @@ pub fn exact<G: GameValueAccess>(game: &G, normalize: Normalize) -> Result<Vec<f
         }
     }
 
-    // Divide by 2^(n-1) to get the “expected marginal over random coalitions excluding i”.
+    // Average over coalitions S ⊆ N\{i}: there are 2^(n-1) such coalitions.
     let denom = (1u64 << (n - 1)) as f64;
     for x in &mut beta {
         *x /= denom;
@@ -67,38 +76,39 @@ pub fn exact<G: GameValueAccess>(game: &G, normalize: Normalize) -> Result<Vec<f
     Ok(apply_normalize(beta, normalize))
 }
 
-/// Monte Carlo estimate of Banzhaf values in O(samples * n).
+/// Approximate the Banzhaf value via Monte Carlo sampling (O(samples * n)).
 ///
-/// Trick: sample a random mask M uniformly over 2^n.
-/// For each i, let base = M with i removed. base is uniform over subsets of N\{i}.
-/// Then add v(base ∪ {i}) - v(base).
-pub fn monte_carlo<G: GameValueAccess>(
-    game: &G,
-    cfg: MonteCarloConfig,
-) -> Result<Vec<f64>, GameError> {
+/// We sample a random coalition M ⊆ N uniformly. For each player i, define base = M \\ {i},
+/// which is uniform over subsets of N\\{i}. Then add the marginal v(base ∪ {i}) - v(base).
+pub fn monte_carlo(game: &TUGame, cfg: MonteCarloConfig) -> Result<Vec<f64>> {
     let n = game.n();
     if n == 0 {
         return Ok(vec![]);
     }
+
     if n > 63 {
-        return Err(GameError::TooManyPlayers { n, max: 63 });
-    }
-    if cfg.samples == 0 {
-        return Err(GameError::InvalidConfig("samples must be > 0"));
+        return Err(TUGameError::Numerical(
+            "monte_carlo Banzhaf requires n <= 63 (u64 mask limitation)",
+        ));
     }
 
-    let mut rng = splitmix64(cfg.seed);
+    if cfg.samples == 0 {
+        return Err(TUGameError::Numerical("samples must be > 0"));
+    }
+
+    let mut rng = ChaCha20Rng::seed_from_u64(cfg.seed);
     let full_mask_max = (1u64 << n) - 1u64;
 
     let mut beta = vec![0.0f64; n];
 
     for _ in 0..cfg.samples {
-        let m = next_u64(&mut rng) & full_mask_max;
+        let m = (rng.gen::<u64>()) & full_mask_max;
 
         for i in 0..n {
             let bit = 1u64 << i;
-            let base = m & !bit;         // remove i if present
-            let with = base | bit;       // add i
+            let base = m & !bit; // remove i
+            let with = base | bit;
+
             let v_base = game.value_mask(base)?;
             let v_with = game.value_mask(with)?;
             beta[i] += v_with - v_base;
@@ -113,37 +123,26 @@ pub fn monte_carlo<G: GameValueAccess>(
     Ok(apply_normalize(beta, cfg.normalize))
 }
 
-fn apply_normalize(mut v: Vec<f64>, norm: Normalize) -> Vec<f64> {
+fn apply_normalize(mut values: Vec<f64>, norm: Normalize) -> Vec<f64> {
     match norm {
-        Normalize::None => v,
+        Normalize::None => values,
         Normalize::L1Abs => {
-            let s: f64 = v.iter().map(|x| x.abs()).sum();
+            let s: f64 = values.iter().map(|x| x.abs()).sum();
             if s > 0.0 {
-                for x in &mut v {
+                for x in &mut values {
                     *x /= s;
                 }
             }
-            v
+            values
         }
         Normalize::Sum => {
-            let s: f64 = v.iter().sum();
+            let s: f64 = values.iter().sum();
             if s != 0.0 {
-                for x in &mut v {
+                for x in &mut values {
                     *x /= s;
                 }
             }
-            v
+            values
         }
     }
-}
-
-/// Tiny deterministic RNG (SplitMix64) so you don’t need rand as a dependency.
-fn splitmix64(seed: u64) -> u64 { seed }
-
-fn next_u64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E3779B97F4A7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-    z ^ (z >> 31)
 }

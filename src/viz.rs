@@ -50,6 +50,30 @@ pub fn shapley_markdown(values: &[f64]) -> String {
     s
 }
 
+/// Save Banzhaf values (or indices) to CSV.
+pub fn save_banzhaf_csv(values: &[f64], path: impl AsRef<Path>) -> Result<()> {
+    let mut wtr =
+        csv::Writer::from_path(path).map_err(|_| TUGameError::Numerical("failed to create csv"))?;
+    wtr.write_record(["player", "value"])
+        .map_err(|_| TUGameError::Numerical("csv write failed"))?;
+    for (i, v) in values.iter().enumerate() {
+        wtr.write_record([i.to_string(), v.to_string()])
+            .map_err(|_| TUGameError::Numerical("csv write failed"))?;
+    }
+    wtr.flush()
+        .map_err(|_| TUGameError::Numerical("csv flush failed"))?;
+    Ok(())
+}
+
+/// Make a markdown table for Banzhaf values (or indices).
+pub fn banzhaf_markdown(values: &[f64]) -> String {
+    let mut s = String::from("| player | banzhaf |\n|---:|---:|\n");
+    for (i, v) in values.iter().enumerate() {
+        s.push_str(&format!("| {} | {:.6} |\n", i, v));
+    }
+    s
+}
+
 fn snapshot(game: &TUGame) -> Result<GameSnapshot> {
     // Hack: detect table by attempting to serialize by querying all masks via v_mask and size 2^n.
     // If n is too large, refuse.
@@ -71,7 +95,7 @@ pub mod plot {
     use plotters::prelude::*;
 
     /// Save a simple bar chart of Shapley values to a PNG file.
-    pub fn save_shapley_png(values: &[f64], path: impl AsRef<Path>) -> Result<()> {
+    pub fn save_shapley_png(values: &[f64], path: impl AsRef<std::path::Path>) -> Result<()> {
         let root = BitMapBackend::new(path.as_ref(), (900, 500)).into_drawing_area();
         root.fill(&WHITE).map_err(|_| TUGameError::Numerical("plot fill failed"))?;
 
@@ -86,7 +110,7 @@ pub mod plot {
             .caption("Shapley values", ("sans-serif", 30))
             .x_label_area_size(40)
             .y_label_area_size(60)
-            .build_cartesian_2d(0..values.len(), (-max_v..max_v))
+            .build_cartesian_2d(0..values.len(), -max_v..max_v)
             .map_err(|_| TUGameError::Numerical("plot build failed"))?;
 
         chart.configure_mesh().draw().map_err(|_| TUGameError::Numerical("plot mesh failed"))?;
@@ -99,4 +123,42 @@ pub mod plot {
         root.present().map_err(|_| TUGameError::Numerical("plot present failed"))?;
         Ok(())
     }
+
+    /// Save a simple bar chart of Banzhaf values to a PNG file.
+    pub fn save_banzhaf_png(values: &[f64], path: impl AsRef<std::path::Path>) -> Result<()> {
+    let root = BitMapBackend::new(path.as_ref(), (900, 500)).into_drawing_area();
+    root.fill(&WHITE)
+        .map_err(|_| TUGameError::Numerical("plot fill failed"))?;
+
+    let max_v = values
+        .iter()
+        .cloned()
+        .map(|x| x.abs())
+        .fold(0.0_f64, f64::max)
+        .max(1e-9);
+
+    let mut chart = ChartBuilder::on(&root)
+        .margin(15)
+        .caption("Banzhaf values", ("sans-serif", 30))
+        .x_label_area_size(40)
+        .y_label_area_size(60)
+        .build_cartesian_2d(0..values.len(), (-max_v * 1.05)..(max_v * 1.05))
+        .map_err(|_| TUGameError::Numerical("plot build failed"))?;
+
+    chart
+        .configure_mesh()
+        .draw()
+        .map_err(|_| TUGameError::Numerical("plot mesh failed"))?;
+
+    chart
+        .draw_series(values.iter().enumerate().map(|(i, v)| {
+            Rectangle::new([(i, 0.0), (i + 1, *v)], BLUE.filled())
+        }))
+        .map_err(|_| TUGameError::Numerical("plot series failed"))?;
+
+    root.present()
+        .map_err(|_| TUGameError::Numerical("plot present failed"))?;
+    Ok(())
+}
+
 }
