@@ -95,6 +95,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   - `find_allocation` (feature `lp`): attempt to find a feasible core allocation via LP
 - `viz`: CSV/JSON exports; optional plotting under `plot`
 
+## Use of AI
+AI, specigfically ChatGPT, has been used to generate documentation for the codebase.
+Documentation aims to makes more readable for human developers. ChatGPT has also been
+used for suggestions regarding Rust code optimization as I am in the process of learning
+the language. Otherwise all code is original.
+
 ## License
 
 MIT
